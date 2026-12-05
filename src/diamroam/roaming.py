@@ -73,6 +73,13 @@ def _flags(value):
         raise ValueError(ERROR)
     if any(char not in FLAGS for char in text):
         raise ValueError(ERROR)
+    # Flags must keep the mandatory, protected, vendor ordering: M before P before V.
+    indices = [FLAGS.index(char) for char in text]
+    if indices != sorted(indices):
+        raise ValueError(ERROR)
+    # The protected bit is only allowed together with the mandatory bit.
+    if "P" in text and "M" not in text:
+        raise ValueError(ERROR)
     return text
 
 
@@ -92,7 +99,12 @@ def _value_for(code, value):
 
 def canonical_message(message):
     """Serialize a submitted message into comparable canonical bytes."""
-    return json.dumps(message, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        message,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
 
 
 def digest_of(message):
@@ -169,7 +181,8 @@ def check_avps(state):
         code = _count(entry["code"], 1, 16777215)
         vendor = _count(entry["vendor"], 0, 65535)
         flags = _flags(entry["flags"])
-        if "V" in flags and vendor == 0:
+        # The vendor bit and the vendor number must stand or fall together.
+        if ("V" in flags) != (vendor != 0):
             raise ValueError(ERROR)
         if vendor == 0:
             known = code in CODES
@@ -178,6 +191,9 @@ def check_avps(state):
         else:
             known = False
         if not known:
+            # An unknown mandatory attribute is refused; optional ones are dropped.
+            if "M" in flags:
+                raise ValueError(ERROR)
             dropped += 1
             continue
         kept.append(
@@ -202,15 +218,22 @@ def check_routing(state):
     if state.get("state") != "avps":
         return state
     by_code = {item["code"]: item["value"] for item in state["avps"] if item["vendor"] == 0}
-    if 283 not in by_code:
-        by_code[283] = "corp.example"
-    if 296 not in by_code:
+    # Both the destination realm and the origin realm attributes are required.
+    if 283 not in by_code or 296 not in by_code:
         raise ValueError(ERROR)
     destination = by_code[283]
     origin = by_code[296]
+    # Equal realms, or a realm already seen on the route record, means a loop.
+    if destination == origin:
+        raise ValueError(ERROR)
+    if destination in state["route"]:
+        raise ValueError(ERROR)
     if destination not in PEERS:
         raise ValueError(ERROR)
     peer, status = PEERS[destination]
+    # Degraded visitor peers only accept accounting traffic.
+    if status == "degraded" and state["command"] != "accounting":
+        raise ValueError(ERROR)
     out = dict(state)
     out["realm"] = destination
     out["peer"] = peer
@@ -227,11 +250,12 @@ def check_proxy(state):
         return state
     hop = state["hop"]
     end = state["end"]
-    if end < hop:
+    # The end-to-end identifier must stay strictly ahead within the hop window.
+    if end <= hop or end - hop > HOP_WINDOW:
         raise ValueError(ERROR)
     if len(state["route"]) > MAX_ROUTES:
         raise ValueError(ERROR)
-    if not any(item["code"] == 264 for item in state["avps"]):
+    if not any(item["code"] == 264 and item["vendor"] == 0 for item in state["avps"]):
         raise ValueError(ERROR)
     out = dict(state)
     out["routes"] = len(state["route"])
@@ -242,11 +266,12 @@ def check_proxy(state):
 
 
 def _reject(stage, reason):
+    cut = STAGES.index(stage) + 1
     return {
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[:cut]),
         "peer": "",
         "realm": "",
         "kept": 0,
